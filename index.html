@@ -55,6 +55,8 @@ button:disabled{opacity:.35}
 .set .v{flex:1}
 .tag{font-size:11px;font-weight:700;color:var(--ok);background:var(--okbg);padding:1px 6px;border-radius:6px;margin-left:6px}
 .done{margin-top:10px}
+.live{font-size:13px;font-weight:700;color:var(--ok);min-height:0;margin-top:6px}
+.live:empty{display:none}
 .empty{color:var(--mute);text-align:center;padding:18px 8px}
 .li{display:flex;align-items:center;gap:6px;padding:6px 0;border-top:1px solid var(--line)}
 .li:first-child{border-top:0}
@@ -173,6 +175,19 @@ svg{width:100%;height:auto;display:block}
     var k = sessKey(prev[prev.length - 1]);
     var list = prev.filter(function (s) { return sessKey(s) === k; });
     return { key: k, ts: list[0].ts, sets: list, top: Math.max.apply(null, list.map(function (s) { return s.w; })) };
+  }
+  // Did a set (w kg × r reps) beat last session?
+  //  - heavier than last session's top weight, or
+  //  - more reps than last session at that weight (70×9 last time → 70×10 now)
+  function beat(last, w, r) {
+    if (!last) return null;
+    if (w > last.top) return { kind: 'weight', diff: w - last.top, text: '+' + fmt(w - last.top) + ' kg' };
+    // compare with last session's sets at the same weight (or the nearest heavier weight if you didn't use this one)
+    var heavier = last.sets.filter(function (s) { return s.w >= w; });
+    var nearest = Math.min.apply(null, heavier.map(function (s) { return s.w; }));
+    var ref = heavier.filter(function (s) { return s.w === nearest; }).reduce(function (a, b) { return !a || b.r > a.r ? b : a; }, null);
+    if (ref && r > ref.r) return { kind: 'reps', diff: r - ref.r, ref: ref, text: '+' + plural(r - ref.r, 'rep') };
+    return null;
   }
   function e1rm(s) { return s.r > 1 ? s.w * (1 + s.r / 30) : s.w; }
   function ensureEx(name) {
@@ -314,11 +329,11 @@ svg{width:100%;height:auto;display:block}
     var ups = 0;
     sets.map(function (s) { return s.ex; }).filter(function (v, i, arr) { return arr.indexOf(v) === i; }).forEach(function (id) {
       var last = lastSession(id), mine = setsIn(a.id, id);
-      if (last && Math.max.apply(null, mine.map(function (s) { return s.w; })) > last.top) ups++;
+      if (mine.some(function (s) { return beat(last, s.w, s.r); })) ups++;
     });
     S.sessions.push({ id: a.id, dayId: a.dayId, day: a.day, start: a.start, end: Date.now(), ex: a.ex });
     S.active = null; persist();
-    toast('Session saved: ' + plural(sets.length, 'set') + (ups ? ', ' + ups + ' weight-up' + (ups > 1 ? 's' : '') + ' 💪' : ''));
+    toast('Session saved: ' + plural(sets.length, 'set') + (ups ? ', beat last time on ' + plural(ups, 'exercise') + ' 💪' : ''));
     render(); window.scrollTo(0, 0);
   }
 
@@ -363,7 +378,13 @@ svg{width:100%;height:auto;display:block}
     var pre = done.length ? done[done.length - 1] : (last ? last.sets.reduce(function (x, y) { return y.w > x.w ? y : x; }) : null);
     var w = h('input', { inputmode: 'decimal', placeholder: 'kg', value: pre ? fmt(pre.w) : '', 'aria-label': e.name + ' weight in kg' });
     var r = h('input', { inputmode: 'numeric', placeholder: 'reps', value: pre ? String(pre.r) : '', 'aria-label': e.name + ' reps' });
-    function bump(el, d, dec) { var x = Math.max(0, (num(el.value) || 0) + d); el.value = dec ? fmt(x) : String(Math.round(x)); }
+    var live = h('div', { class: 'live', 'aria-live': 'polite' });
+    function preview() {
+      var b = beat(last, num(w.value), parseInt(r.value, 10));
+      live.textContent = b ? '▲ Beats last session: ' + b.text : '';
+    }
+    w.addEventListener('input', preview); r.addEventListener('input', preview);
+    function bump(el, d, dec) { var x = Math.max(0, (num(el.value) || 0) + d); el.value = dec ? fmt(x) : String(Math.round(x)); preview(); }
     card.append(h('div', { class: 'inputs' },
       h('div', null, h('label', { text: 'Weight (kg)' }), h('div', { class: 'step' },
         h('button', { 'aria-label': 'Less weight', text: '−', onclick: function () { bump(w, -STEP_W, true); } }), w,
@@ -371,18 +392,19 @@ svg{width:100%;height:auto;display:block}
       h('div', null, h('label', { text: 'Reps' }), h('div', { class: 'step' },
         h('button', { 'aria-label': 'Fewer reps', text: '−', onclick: function () { bump(r, -1); } }), r,
         h('button', { 'aria-label': 'More reps', text: '+', onclick: function () { bump(r, 1); } }))),
-      h('button', { class: 'btn', text: 'Log', onclick: function () { logSet(id, w, r); } })));
+      h('button', { class: 'btn', text: 'Log', onclick: function () { logSet(id, w, r); } })), live);
+    preview();
 
     if (done.length) {
       var list = h('div', { class: 'done' }), all = setsOf(id);
       done.forEach(function (s, i) {
         var before = all.filter(function (x) { return x.ts < s.ts; });
         var isPR = before.length && s.w > Math.max.apply(null, before.map(function (x) { return x.w; }));
-        var up = last && s.w > last.top;
+        var up = beat(last, s.w, s.r);
         list.append(h('div', { class: 'set' },
           h('span', { class: 'n', text: String(i + 1) }),
           h('span', { class: 'v' }, fmt(s.w) + ' kg × ' + s.r,
-            isPR ? h('span', { class: 'tag', text: 'PR' }) : (up ? h('span', { class: 'tag', text: '▲ up' }) : null)),
+            isPR ? h('span', { class: 'tag', text: 'PR' }) : (up ? h('span', { class: 'tag', text: '▲ ' + up.text }) : null)),
           confirmBtn('Delete', function () { S.sets = S.sets.filter(function (x) { return x.id !== s.id; }); persist(); renderSession(); })));
       });
       card.append(list);
@@ -395,14 +417,16 @@ svg{width:100%;height:auto;display:block}
     if (!(w >= 0)) { toast('Enter a weight (0 for bodyweight)', true); wEl.focus(); return; }
     if (!(r > 0)) { toast('Enter the number of reps', true); rEl.focus(); return; }
     var last = lastSession(id);
-    var prevMax = Math.max.apply(null, [-1].concat(setsIn(a.id, id).map(function (s) { return s.w; })));
+    var earlier = setsIn(a.id, id);
     S.sets.push({ id: uid(), ts: Date.now(), ex: id, w: w, r: r, sess: a.id });
     persist();
     var name = ex(id).name;
-    if (last && w > last.top && w > prevMax) {
-      var diff = fmt(w - last.top);
-      toast('▲ ' + name + ': ' + fmt(w) + ' kg, +' + diff + ' kg vs last session');
-      phoneNotify('Weight up! 💪', name + ': ' + fmt(w) + ' kg (+' + diff + ' kg vs ' + nice(last.ts) + ')');
+    var b = beat(last, w, r);
+    var already = earlier.some(function (s) { return s.w === w && s.r >= r; }) || (b && b.kind === 'weight' && earlier.some(function (s) { return s.w >= w; }));
+    if (b && !already) {
+      var vs = b.kind === 'weight' ? 'vs ' + fmt(last.top) + ' kg last session' : 'vs ' + fmt(b.ref.w) + ' × ' + b.ref.r + ' last session';
+      toast('▲ ' + name + ' ' + fmt(w) + ' × ' + r + ': ' + b.text + ' ' + vs);
+      phoneNotify(b.kind === 'weight' ? 'Weight up! 💪' : 'More reps! 💪', name + ': ' + fmt(w) + ' kg × ' + r + ' (' + b.text + ' ' + vs + ')');
     } else toast('Logged ' + name + ' ' + fmt(w) + ' × ' + r);
     renderSession();
   }
@@ -515,8 +539,8 @@ svg{width:100%;height:auto;display:block}
   /* ---------------- more ---------------- */
   function renderMore() {
     var v = $('v-more'); v.textContent = '';
-    var nCard = h('div', { class: 'card' }, h('div', { class: 'exname', text: 'Weight-up alerts' }),
-      h('p', { class: 'note', text: 'You always get a banner in the app when a set is heavier than last session. You can also get an iPhone notification.' }));
+    var nCard = h('div', { class: 'card' }, h('div', { class: 'exname', text: 'Progress alerts' }),
+      h('p', { class: 'note', text: 'You get a banner in the app when a set beats last session: more weight, or more reps at the same weight (70×9 → 70×10). You can also get an iPhone notification.' }));
     var supported = 'Notification' in window && 'serviceWorker' in navigator;
     var standalone = (window.matchMedia && window.matchMedia('(display-mode: standalone)').matches) || navigator.standalone;
     if (!supported) {
