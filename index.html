@@ -174,20 +174,19 @@ svg{width:100%;height:auto;display:block}
     if (!prev.length) return null;
     var k = sessKey(prev[prev.length - 1]);
     var list = prev.filter(function (s) { return sessKey(s) === k; });
-    return { key: k, ts: list[0].ts, sets: list, top: Math.max.apply(null, list.map(function (s) { return s.w; })) };
+    var best = bestSet(list);
+    return { key: k, ts: list[0].ts, sets: list, best: best, top: score(best) };
   }
-  // Did a set (w kg × r reps) beat last session?
-  //  - heavier than last session's top weight, or
-  //  - more reps than last session at that weight (70×9 last time → 70×10 now)
+  // Did a set beat last session? Compared by estimated 1RM (Epley: kg × (1 + reps/30)),
+  // so 70×10 beats 70×9, but 70×10 does NOT beat 75×9. Bodyweight sets (0 kg) compare by reps.
+  function score(s) { return s.w > 0 ? e1rm(s) : s.r / 1000; }
+  function bestSet(list) { return list.reduce(function (a, b) { return score(b) > score(a) ? b : a; }); }
   function beat(last, w, r) {
-    if (!last) return null;
-    if (w > last.top) return { kind: 'weight', diff: w - last.top, text: '+' + fmt(w - last.top) + ' kg' };
-    // compare with last session's sets at the same weight (or the nearest heavier weight if you didn't use this one)
-    var heavier = last.sets.filter(function (s) { return s.w >= w; });
-    var nearest = Math.min.apply(null, heavier.map(function (s) { return s.w; }));
-    var ref = heavier.filter(function (s) { return s.w === nearest; }).reduce(function (a, b) { return !a || b.r > a.r ? b : a; }, null);
-    if (ref && r > ref.r) return { kind: 'reps', diff: r - ref.r, ref: ref, text: '+' + plural(r - ref.r, 'rep') };
-    return null;
+    if (!last || !(w >= 0) || !(r > 0)) return null;
+    var set = { w: w, r: r };
+    if (score(set) <= last.top) return null;
+    var b = last.best, gain = w > 0 && b.w > 0 ? ' (est. 1RM +' + fmt(Math.round((e1rm(set) - e1rm(b)) * 10) / 10) + ' kg)' : '';
+    return { ref: b, text: 'beats ' + fmt(b.w) + '×' + b.r + gain };
   }
   function e1rm(s) { return s.r > 1 ? s.w * (1 + s.r / 30) : s.w; }
   function ensureEx(name) {
@@ -329,7 +328,7 @@ svg{width:100%;height:auto;display:block}
     var ups = 0;
     sets.map(function (s) { return s.ex; }).filter(function (v, i, arr) { return arr.indexOf(v) === i; }).forEach(function (id) {
       var last = lastSession(id), mine = setsIn(a.id, id);
-      if (mine.some(function (s) { return beat(last, s.w, s.r); })) ups++;
+      if (mine.length && beat(last, bestSet(mine).w, bestSet(mine).r)) ups++;
     });
     S.sessions.push({ id: a.id, dayId: a.dayId, day: a.day, start: a.start, end: Date.now(), ex: a.ex });
     S.active = null; persist();
@@ -371,17 +370,18 @@ svg{width:100%;height:auto;display:block}
     var lastLine = h('div', { class: 'last' });
     if (last) {
       lastLine.append('Last time (' + nice(last.ts) + '): ');
-      last.sets.forEach(function (s, i) { if (i) lastLine.append(', '); lastLine.append(h('b', { text: fmt(s.w) + '×' + s.r })); });
+      last.sets.forEach(function (s, i) { if (i) lastLine.append(', '); lastLine.append(s === last.best ? h('b', { text: fmt(s.w) + '×' + s.r + ' ★' }) : fmt(s.w) + '×' + s.r); });
+      if (last.best.w > 0) lastLine.append(h('br'), 'Beat ★ (est. 1RM ' + fmt(Math.round(e1rm(last.best) * 10) / 10) + ' kg) for an alert');
     } else lastLine.textContent = 'First time doing this one.';
     card.append(lastLine);
 
-    var pre = done.length ? done[done.length - 1] : (last ? last.sets.reduce(function (x, y) { return y.w > x.w ? y : x; }) : null);
+    var pre = done.length ? done[done.length - 1] : (last ? last.best : null);
     var w = h('input', { inputmode: 'decimal', placeholder: 'kg', value: pre ? fmt(pre.w) : '', 'aria-label': e.name + ' weight in kg' });
     var r = h('input', { inputmode: 'numeric', placeholder: 'reps', value: pre ? String(pre.r) : '', 'aria-label': e.name + ' reps' });
     var live = h('div', { class: 'live', 'aria-live': 'polite' });
     function preview() {
       var b = beat(last, num(w.value), parseInt(r.value, 10));
-      live.textContent = b ? '▲ Beats last session: ' + b.text : '';
+      live.textContent = b ? '▲ This ' + b.text + ' from last session' : '';
     }
     w.addEventListener('input', preview); r.addEventListener('input', preview);
     function bump(el, d, dec) { var x = Math.max(0, (num(el.value) || 0) + d); el.value = dec ? fmt(x) : String(Math.round(x)); preview(); }
@@ -422,11 +422,11 @@ svg{width:100%;height:auto;display:block}
     persist();
     var name = ex(id).name;
     var b = beat(last, w, r);
-    var already = earlier.some(function (s) { return s.w === w && s.r >= r; }) || (b && b.kind === 'weight' && earlier.some(function (s) { return s.w >= w; }));
+    // alert the first set that beats last session, and again only if a later set beats this session's best so far
+    var already = earlier.length && score({ w: w, r: r }) <= score(bestSet(earlier));
     if (b && !already) {
-      var vs = b.kind === 'weight' ? 'vs ' + fmt(last.top) + ' kg last session' : 'vs ' + fmt(b.ref.w) + ' × ' + b.ref.r + ' last session';
-      toast('▲ ' + name + ' ' + fmt(w) + ' × ' + r + ': ' + b.text + ' ' + vs);
-      phoneNotify(b.kind === 'weight' ? 'Weight up! 💪' : 'More reps! 💪', name + ': ' + fmt(w) + ' kg × ' + r + ' (' + b.text + ' ' + vs + ')');
+      toast('▲ ' + name + ' ' + fmt(w) + '×' + r + ' ' + b.text);
+      phoneNotify('Stronger than last time! 💪', name + ': ' + fmt(w) + '×' + r + ' ' + b.text + ' from ' + nice(last.ts));
     } else toast('Logged ' + name + ' ' + fmt(w) + ' × ' + r);
     renderSession();
   }
@@ -540,7 +540,7 @@ svg{width:100%;height:auto;display:block}
   function renderMore() {
     var v = $('v-more'); v.textContent = '';
     var nCard = h('div', { class: 'card' }, h('div', { class: 'exname', text: 'Progress alerts' }),
-      h('p', { class: 'note', text: 'You get a banner in the app when a set beats last session: more weight, or more reps at the same weight (70×9 → 70×10). You can also get an iPhone notification.' }));
+      h('p', { class: 'note', text: 'You get a banner in the app when a set beats your best set from last session, compared by estimated 1RM. So 70×10 beats 70×9, but not 75×9. You can also get an iPhone notification.' }));
     var supported = 'Notification' in window && 'serviceWorker' in navigator;
     var standalone = (window.matchMedia && window.matchMedia('(display-mode: standalone)').matches) || navigator.standalone;
     if (!supported) {
